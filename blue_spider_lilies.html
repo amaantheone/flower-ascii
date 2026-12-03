@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Blue lilies</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{position:fixed;left:0;top:0;width:100vw;height:100vh;display:block;pointer-events:none}
+  #msg{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);color:#678;font:14px monospace;display:none}
+</style>
+</head>
+<body>
+<canvas id="streak"></canvas>
+<canvas id="gl"></canvas>
+<div id="msg">WebGL is not available in this browser.</div>
+<script>
+/* ------------------------------------------------------------------
+   Blue lilies, grown from math and drawn as a living point cloud.
+   - petals: dense velvet points, dark speckles, pale midrib, fuzzy white fringe
+   - stamens: aqua filaments with chunky blue anthers
+   - horizontal light streaks drift behind the flowers
+   - the whole bouquet turns a few degrees, slowly and forever (no mouse input)
+------------------------------------------------------------------- */
+(() => {
+const TAU = Math.PI * 2;
+
+/* ---------- helpers ---------- */
+function mulberry(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const rnd = mulberry(7);
+const R = (a, b) => a + (b - a) * rnd();
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const mix = (a, b, t) => a + (b - a) * t;
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const norm = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0]/l, v[1]/l, v[2]/l]; };
+const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+const lin = (a, sa, b, sb) => [a[0]*sa+b[0]*sb, a[1]*sa+b[1]*sb, a[2]*sa+b[2]*sb];
+const mixc = (c1, c2, t) => [mix(c1[0],c2[0],t), mix(c1[1],c2[1],t), mix(c1[2],c2[2],t)];
+const hash = (a, b, c) => { const h = Math.sin(a*127.1 + b*311.7 + c*74.7) * 43758.5453; return h - Math.floor(h); };
+const TO_LIGHT = norm([-0.55, -0.65, 0.5]);
+
+/* ---------- vertex buffers ---------- */
+const FL = 11; // x y z | r g b | size | nx ny nz | sway
+class Buf {
+  constructor(cap){ this.a = new Float32Array(cap * FL); this.n = 0; }
+  put(x,y,z, r,g,b, size, nx,ny,nz, sway){
+    if ((this.n + 1) * FL > this.a.length) return;
+    const o = this.n * FL, a = this.a;
+    a[o]=x; a[o+1]=y; a[o+2]=z; a[o+3]=r/255; a[o+4]=g/255; a[o+5]=b/255;
+    a[o+6]=size; a[o+7]=nx; a[o+8]=ny; a[o+9]=nz; a[o+10]=sway; this.n++;
+  }
+}
+const body = new Buf(1100000), glow = new Buf(70000);
+
+/* ---------- flower building blocks ---------- */
+function makeFlower(c) {
+  const a = norm(c.a);
+  const h = Math.abs(a[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+  const u = norm(cross(a, h)), v = cross(a, u);
+  return { c: [c.x, c.y, c.z], a, u, v, sc: c.sc, L: 124 * c.sc, W: 25 * c.sc, cfg: c, phi0: R(0, TAU) };
+}
+
+function speckle(uu, vv, t, k) {
+  const cs = 5.4, ci = Math.floor(uu / cs), cj = Math.floor(vv / cs);
+  const f = hash(ci, cj, k);
+  if (f < 0.78 - 0.16 * (1 - t)) return 0;
+  const cx = (ci + 0.2 + 0.6 * hash(ci, cj, k + 3)) * cs, cy = (cj + 0.2 + 0.6 * hash(ci, cj, k + 7)) * cs;
+  const r = 1.2 + 1.9 * hash(ci, cj, k + 11), d = Math.hypot(uu - cx, vv - cy);
+  return d < r ? 1 - d / r : 0;
+}
+
+function addTepal(F, k, shrink = 1) {
+  const { c, a, u, v, sc } = F;
+  const phi = k * TAU / 6 + F.phi0 + R(-.14, .14);
+  const rh = lin(u, Math.cos(phi), v, Math.sin(phi));
+  const th = lin(u, -Math.sin(phi), v, Math.cos(phi));
+  const L = F.L * shrink * R(.9, 1.1), Wd = F.W * (shrink < 1 ? shrink * 0.8 : 1) * R(.9, 1.12);
+  const b0 = R(.85, 1.3), b1 = R(2.5, 3.3);
+  const twist = R(-1.1, 1.1), ph1 = R(0, TAU), ph2 = R(0, TAU), seed = R(0, 1000);
+  const sp = 1.05;
+  const nT = Math.ceil(L / sp);
+  let p = lin(c, 1, rh, 4 * sc);
+  const step = L / nT;
+  for (let i = 0; i <= nT; i++) {
+    const t = i / nT;
+    const beta = b0 + (b1 - b0) * Math.pow(t, 1.3);
+    const d = lin(a, Math.cos(beta), rh, Math.sin(beta));
+    const n = norm(cross(d, th));
+    const w = Wd * (0.2 + 0.8 * Math.sin(Math.PI * Math.pow(t, 0.62))) * (1 - 0.18 * t) * (1 - 0.5 * Math.pow(t, 8)) + 0.8;
+    const psi = twist * t, cp = Math.cos(psi), sn = Math.sin(psi);
+    const ns = Math.max(2, Math.ceil(2 * w / sp));
+    for (let j = 0; j <= ns; j++) {
+      const s = -1 + 2 * (j + R(-.3, .3)) / ns, as = Math.min(1, Math.abs(s));
+      const wave = Math.sin(t * 15 + ph1 + s * 2.2) * Math.pow(as, 1.3) * 5.0 * sc * (0.3 + t)
+                 + Math.sin(t * 5.5 + ph2) * 3.2 * sc * t;
+      const px = p[0] + s*w*(cp*th[0] + sn*n[0]) + n[0]*wave;
+      const py = p[1] + s*w*(cp*th[1] + sn*n[1]) + n[1]*wave;
+      const pz = p[2] + s*w*(cp*th[2] + sn*n[2]) + n[2]*wave;
+
+      // velvet blue, deep at the throat, lighter toward the tips
+      let col = mixc([22, 58, 178], [58, 128, 232], smooth(0, .75, t));
+      col = mixc(col, [122, 190, 248], Math.pow(t, 2.4) * .75);
+      const rib = Math.exp(-Math.pow(s / (0.055 + 0.15 * (1 - t)), 2));
+      const spk = speckle(t * L, s * w, t, seed) * (1 - rib);
+      if (spk > 0) col = mixc(col, [6, 18, 78], Math.min(1, spk * 1.3));
+      col = mixc(col, [196, 244, 238], rib * (0.82 - 0.4 * t));
+      const ef = smooth(.74, 1, as);
+      col = mixc(col, [228, 232, 255], ef * .88);
+      const nz = R(.9, 1.08);
+      body.put(px, py, pz, col[0]*nz, col[1]*nz, col[2]*nz, 2.5, n[0], n[1], n[2], t * .8);
+
+      // fuzzy white-lavender fringe
+      const edge = as > .86, tip = t > .95;
+      if ((edge && rnd() < .85) || (tip && rnd() < .4)) {
+        const side = s < 0 ? -1 : 1;
+        let hd = lin(lin(th, side * cp, n, side * sn), 1, d, tip ? .8 : .12);
+        hd = norm(lin(hd, 1, [R(-1,1), R(-1,1), R(-1,1)], .55));
+        const hl = R(3, 10) * sc;
+        for (let q = 1; q <= 3; q++) {
+          const f = q / 3;
+          const hc = mixc([240, 242, 255], [168, 158, 236], f * R(.2, 1));
+          body.put(px + hd[0]*hl*f, py + hd[1]*hl*f, pz + hd[2]*hl*f, hc[0], hc[1], hc[2], 1.25, 0, 0, 0, t * .9);
+        }
+      }
+      if (edge && rnd() < .035) glow.put(px, py, pz, 24, 30, 54, 26 * sc, 0, 0, 0, t * .8);
+    }
+    p = lin(p, 1, d, step);
+  }
+}
+
+function addStamen(F) {
+  const { c, a, u, v, sc } = F;
+  const phi = R(0, TAU);
+  const rh = lin(u, Math.cos(phi), v, Math.sin(phi));
+  const th = lin(u, -Math.sin(phi), v, Math.cos(phi));
+  const b0 = R(.9, 1.7);
+  const d0 = norm(lin(a, Math.cos(b0), rh, Math.sin(b0)));
+  const Ls = F.L * R(1.35, 2.2), stepL = .9, n = Math.ceil(Ls / stepL);
+  const k = R(.3, .95), sway = R(.05, .22), ph = R(0, TAU), up = [0, -1, 0];
+  let p = c.slice(), d = d0;
+  for (let i = 0; i <= n; i++) {
+    const t = i / n, gg = Math.min(Math.pow(t, 1.5) * k, .9);
+    d = norm(lin(lin(d0, 1 - gg, up, gg), 1, th, Math.sin(t * 4 + ph) * sway));
+    p = lin(p, 1, d, stepL);
+    const col = mixc([150, 220, 200], [196, 238, 245], t);
+    body.put(p[0], p[1], p[2], col[0], col[1], col[2], mix(2.6, 1.9, t), 0, 0, 0, Math.pow(t, 1.4) * 1.2);
+  }
+  // chunky glossy anther
+  const e1 = d;
+  let e2 = cross(e1, [0, 0, 1]); if (Math.hypot(e2[0], e2[1], e2[2]) < .1) e2 = cross(e1, [0, 1, 0]);
+  e2 = norm(e2); const e3 = norm(cross(e1, e2));
+  const aL = R(11, 15) * sc, aW = R(5, 6.5) * sc;
+  const pc = lin(p, 1, e1, aL * .9);
+  for (let i = 0; i < 380; i++) {
+    const th1 = Math.acos(R(-1, 1)), th2 = R(0, TAU);
+    const x = Math.cos(th1), y = Math.sin(th1) * Math.cos(th2), z = Math.sin(th1) * Math.sin(th2);
+    const nrm = norm(lin(lin(e1, x, e2, y), 1, e3, z));
+    let col = mixc([18, 52, 150], [64, 140, 236], dot(nrm, TO_LIGHT) * .5 + .5);
+    if (rnd() < .12) col = mixc(col, [180, 225, 255], .7);
+    body.put(pc[0] + e1[0]*x*aL + e2[0]*y*aW + e3[0]*z*aW,
+             pc[1] + e1[1]*x*aL + e2[1]*y*aW + e3[1]*z*aW,
+             pc[2] + e1[2]*x*aL + e2[2]*y*aW + e3[2]*z*aW,
+             col[0], col[1], col[2], 2.5, nrm[0], nrm[1], nrm[2], Math.pow(1, 1.4) * 1.2);
+  }
+}
+
+function addCore(F) {
+  const { c, sc } = F;
+  for (let i = 0; i < 700; i++) {
+    let x, y, z; do { x = R(-1,1); y = R(-1,1); z = R(-1,1); } while (x*x + y*y + z*z > 1);
+    const col = mixc([120, 220, 196], [214, 250, 236], rnd());
+    body.put(c[0] + x*13*sc, c[1] + y*13*sc, c[2] + z*10*sc, col[0], col[1], col[2], 2.6, x, y, z, 0);
+  }
+}
+
+function addStem(F) {
+  const cfg = F.cfg, top = F.c;
+  const P0 = [cfg.bx, 640, top[2] + 8], P3 = [top[0], top[1] + 6, top[2] + 8];
+  const P1 = [P0[0] + cfg.bend, P0[1] - (P0[1] - top[1]) * .42, P0[2]];
+  const P2 = [top[0] - (top[0] - P0[0]) * .1 + cfg.bend * .2, top[1] + (P0[1] - top[1]) * .3, top[2] + 8];
+  const B = t => { const m = 1 - t; return [0,1,2].map(i => m*m*m*P0[i] + 3*m*m*t*P1[i] + 3*m*t*t*P2[i] + t*t*t*P3[i]); };
+  const T = 900;
+  let prev = B(0);
+  for (let i = 1; i <= T; i++) {
+    const t = i / T, p = B(t);
+    const tx = p[0] - prev[0], ty = p[1] - prev[1], tl = Math.hypot(tx, ty) || 1;
+    const N1 = [-ty / tl, tx / tl, 0];
+    const rad = mix(cfg.r0, cfg.r1, t);
+    const nth = Math.ceil(rad * 2.2), steps = Math.max(1, Math.round(tl / 1.1));
+    for (let q = 0; q < steps; q++) for (let j = 0; j < nth; j++) {
+      const th = Math.PI * (j + rnd()) / nth;
+      const nrm = [Math.cos(th)*N1[0], Math.cos(th)*N1[1], -Math.sin(th)];
+      const lit = Math.max(0, dot(nrm, TO_LIGHT));
+      const f = clamp(.25 + lit * .8 + R(-.06, .06), 0, 1);
+      const col = mixc([14, 46, 24], [104, 170, 84], f);
+      body.put(prev[0] + (p[0]-prev[0])*q/steps + rad*Math.cos(th)*N1[0],
+               prev[1] + (p[1]-prev[1])*q/steps + rad*Math.cos(th)*N1[1],
+               p[2] - rad*Math.sin(th), col[0], col[1], col[2], 2.4, nrm[0], nrm[1], nrm[2], 0);
+    }
+    prev = p;
+  }
+}
+
+/* ---------- the bouquet (widescreen layout) ---------- */
+const flowers = [
+  { x: -420, y:  -70, z:  40, a: [-.85, -.20, -.45], sc: 1.00, bx: -20, bend: -150, r0: 8.5, r1: 5.5 },
+  { x:  -30, y: -250, z: 110, a: [ .45, -.35, -.80], sc: 0.98, bx:   0, bend:  -20, r0: 8.5, r1: 5.5 },
+  { x:  400, y: -110, z: -30, a: [ .85, -.25, -.45], sc: 1.02, bx:  25, bend:  150, r0: 8.5, r1: 5.5 },
+  { x:   20, y:  130, z: -90, a: [ .05, -.30, -.95], sc: 0.90, bx:  10, bend:    0, r0: 8.5, r1: 5.5 },
+].map(makeFlower);
+
+flowers.forEach(F => {
+  addStem(F);
+  for (let k = 0; k < 6; k++) addTepal(F, k);
+  for (let k = 0; k < 5; k++) addTepal(F, k * 1.2 + .5, .62);
+  addCore(F);
+  for (let i = 0; i < 13; i++) addStamen(F);
+});
+
+/* ---------- WebGL ---------- */
+const glc = document.getElementById('gl');
+const gl = glc.getContext('webgl', { alpha: true, premultipliedAlpha: true, antialias: false });
+if (!gl) { document.getElementById('msg').style.display = 'block'; return; }
+
+const VS = `
+attribute vec3 aPos; attribute vec3 aCol; attribute float aSize; attribute vec3 aNrm; attribute float aSway;
+uniform mat3 uRot; uniform float uTime, uHalfW, uHalfH, uPx;
+varying vec3 vCol;
+void main(){
+  vec3 p = aPos;
+  float ph = aPos.x*0.013 + aPos.y*0.017;
+  p += aSway * 6.0 * vec3(sin(uTime*0.7+ph), cos(uTime*0.55+ph*1.3), 0.5*sin(uTime*0.4+ph*0.7));
+  p = uRot * p;
+  float w = 1.0 + p.z * 0.00045;
+  gl_Position = vec4(p.x/uHalfW, -p.y/uHalfH, p.z*0.0006, w);
+  gl_PointSize = max(1.0, aSize * uPx / w);
+  float shade = 1.0;
+  if (length(aNrm) > 0.1) {
+    vec3 n = normalize(uRot * aNrm);
+    float lit = abs(dot(n, normalize(vec3(-0.55,-0.65,0.5))));
+    shade = 0.58 + 0.62*lit + pow(1.0-abs(n.z), 2.0)*0.14;
+  }
+  float fade = 1.0 - smoothstep(330.0, 600.0, aPos.y);
+  vCol = aCol * shade * fade;
+}`;
+const FS = `
+precision mediump float;
+varying vec3 vCol; uniform float uGlow;
+void main(){
+  vec2 d = gl_PointCoord - 0.5; float r2 = dot(d,d);
+  if (uGlow < 0.5) { if (r2 > 0.25) discard; gl_FragColor = vec4(vCol, 1.0); }
+  else { float a = exp(-r2 * 16.0); gl_FragColor = vec4(vCol * a, 0.0); }
+}`;
+function sh(type, src){ const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s)); return s; }
+const prog = gl.createProgram();
+gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog); gl.useProgram(prog);
+const loc = n => gl.getAttribLocation(prog, n), U = n => gl.getUniformLocation(prog, n);
+function upload(b){ const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, b.a.subarray(0, b.n * FL), gl.STATIC_DRAW); return buf; }
+const bodyBuf = upload(body), glowBuf = upload(glow);
+function bind(buf){
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  const S = FL * 4, set = (n, size, off) => { const l = loc(n); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, size, gl.FLOAT, false, S, off * 4); };
+  set('aPos', 3, 0); set('aCol', 3, 3); set('aSize', 1, 6); set('aNrm', 3, 7); set('aSway', 1, 10);
+}
+const uRot = U('uRot'), uTime = U('uTime'), uHalfW = U('uHalfW'), uHalfH = U('uHalfH'), uPx = U('uPx'), uGlow = U('uGlow');
+
+/* ---------- streaks behind the flowers ---------- */
+const sc2 = document.getElementById('streak'), sx = sc2.getContext('2d');
+const streaks = [];
+for (let i = 0; i < 170; i++) {
+  const wy = (rnd() + rnd() + rnd() - 1.5) * 520 - 30;
+  const len = R(180, 760), x0 = R(-780, 620 - len * .3);
+  const cx = x0 + len / 2;
+  const reg = Math.exp(-Math.pow(cx / 700, 2) - Math.pow((wy + 30) / 420, 2));
+  streaks.push({ wy, x0, len, a: R(.08, .38) * reg, ph: R(0, TAU), sp: R(.15, .45), amp: R(8, 26), g: null });
+}
+
+let W = 0, H = 0, halfW = 1, halfH = 1, px = 1, dpr = 1;
+function resize(){
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = Math.floor(innerWidth * dpr); H = Math.floor(innerHeight * dpr);
+  glc.width = sc2.width = W; glc.height = sc2.height = H;
+  const aspect = W / H;
+  halfH = Math.max(640, 880 / aspect); halfW = halfH * aspect;
+  px = H / (2 * halfH);
+  gl.viewport(0, 0, W, H);
+  for (const s of streaks) {
+    const x0 = W/2 + s.x0 * px, x1 = W/2 + (s.x0 + s.len) * px;
+    const g = sx.createLinearGradient(x0, 0, x1, 0);
+    g.addColorStop(0, 'rgba(210,222,255,0)'); g.addColorStop(.2, 'rgba(210,222,255,1)');
+    g.addColorStop(.8, 'rgba(210,222,255,1)'); g.addColorStop(1, 'rgba(210,222,255,0)');
+    s.g = g; s.sx0 = x0; s.sx1 = x1; s.sy = H/2 + s.wy * px;
+  }
+}
+addEventListener('resize', resize); resize();
+
+gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS);
+gl.clearColor(0, 0, 0, 0);
+
+function frame(ms){
+  const t = ms / 1000;
+  // very slow, very small, endless turning
+  const yaw = .17 * Math.sin(t * .31) + .035 * Math.sin(t * .83 + 1.3);
+  const pit = .055 * Math.sin(t * .23 + 1.0);
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pit), sp = Math.sin(pit);
+  // Rx(pit) * Ry(yaw), column-major
+  const m = new Float32Array([
+    cy,         sp * sy,   -cp * sy,
+    0,          cp,         sp,
+    sy,        -sp * cy,    cp * cy ]);
+
+  // streaks (2D layer)
+  sx.clearRect(0, 0, W, H);
+  sx.lineWidth = Math.max(1, dpr);
+  for (const s of streaks) {
+    const dx = (Math.sin(t * s.sp + s.ph) * s.amp + yaw * 160) * px;
+    sx.save(); sx.translate(dx, 0);
+    sx.globalAlpha = s.a * (.65 + .35 * Math.sin(t * .8 + s.ph * 2));
+    sx.strokeStyle = s.g;
+    sx.beginPath(); sx.moveTo(s.sx0, Math.round(s.sy) + .5); sx.lineTo(s.sx1, Math.round(s.sy) + .5); sx.stroke();
+    sx.restore();
+  }
+
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.uniformMatrix3fv(uRot, false, m);
+  gl.uniform1f(uTime, t); gl.uniform1f(uHalfW, halfW); gl.uniform1f(uHalfH, halfH); gl.uniform1f(uPx, px);
+
+  gl.disable(gl.BLEND); gl.depthMask(true); gl.uniform1f(uGlow, 0);
+  bind(bodyBuf); gl.drawArrays(gl.POINTS, 0, body.n);
+
+  gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ZERO, gl.ONE); gl.depthMask(false); gl.uniform1f(uGlow, 1);
+  bind(glowBuf); gl.drawArrays(gl.POINTS, 0, glow.n);
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
